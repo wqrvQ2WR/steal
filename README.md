@@ -1,0 +1,56 @@
+# steal 🕵️
+
+웹페이지 주소를 넣으면 그 페이지가 불러오는 **모든 소스**(HTML · CSS · JS · 이미지 · 폰트 · 아이콘 · 미디어)를 통째로 긁어서 로컬에 저장하는 터미널 CLI.
+
+- **의존성 없음** — 순수 Python 표준 라이브러리만 사용 (pip install 불필요)
+- **꼼꼼함** — HTML 태그뿐 아니라 CSS 안의 `url()` / `@import` 까지 파고들어 폰트·배경 이미지까지 수집
+- **빠름** — 동시 다운로드
+- 단일 페이지만 긁습니다 (링크 타고 크롤링 X)
+
+## 사용법
+
+```bash
+python3 steal.py <주소>
+```
+
+### 예시
+
+```bash
+python3 steal.py python.org
+python3 steal.py https://example.com --out ~/디자인참고
+python3 steal.py naver.com --sort          # 종류별 폴더로 정리
+```
+
+## 옵션
+
+| 옵션 | 설명 | 기본값 |
+|------|------|--------|
+| `--out <폴더>` | 저장 폴더 | `~/assets` |
+| `-j, --jobs <n>` | 동시 다운로드 수 | `8` |
+| `-s, --sort` | `(타이틀)이미지` / `(타이틀)오디오` / `(타이틀)동영상` 식으로 종류별 폴더에 분류 저장 | off |
+| `help` | 도움말 | |
+
+## 저장 방식
+
+기본 모드는 원본 사이트의 경로 구조를 그대로 보존합니다:
+
+```
+~/assets/www.python.org/static/img/python-logo.png
+```
+
+`--sort` 모드는 사이트 타이틀 + 종류별 폴더로 정리합니다:
+
+```
+~/assets/Welcome to Python.org이미지/
+~/assets/Welcome to Python.org폰트/
+~/assets/Welcome to Python.org스크립트/
+```
+
+## 별칭 등록 (선택)
+
+```bash
+echo "alias steal='python3 \"$PWD/steal.py\"'" >> ~/.zshrc
+source ~/.zshrc
+# 이제 어디서든:
+steal python.org
+```
