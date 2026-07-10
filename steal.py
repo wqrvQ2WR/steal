@@ -225,6 +225,7 @@ def print_help():
   {C.YEL}--out{C.R}       저장 폴더            {C.DIM}(기본: ~/assets){C.R}
   {C.YEL}-j, --jobs{C.R}  동시 다운로드 수      {C.DIM}(기본: 8){C.R}
   {C.YEL}-s, --sort{C.R}  종류별 폴더로 나눠 저장 {C.DIM}((타이틀)이미지/오디오/동영상 …){C.R}
+  {C.YEL}-p, --photos{C.R} 미디어만 가져오기      {C.DIM}(사진·gif·비디오·오디오, CSS·JS·폰트 제외){C.R}
   {C.YEL}help{C.R}        이 도움말 보기
 
 {C.B}예시{C.R}
@@ -258,6 +259,8 @@ def main():
     ap.add_argument("-j", "--jobs", type=int, default=8, help="동시 다운로드 수")
     ap.add_argument("-s", "--sort", action="store_true",
                     help="(타이틀)이미지/(타이틀)오디오/(타이틀)동영상 식으로 종류별 폴더에 저장")
+    ap.add_argument("-p", "--photos", action="store_true",
+                    help="사진·gif·비디오·오디오 같은 미디어만 골라 저장 (CSS·JS·폰트·HTML 제외)")
     args = ap.parse_args()
 
     url = args.url
@@ -298,25 +301,38 @@ def main():
     for blob in parser.style_blobs:
         collect_from_css(blob, base, seen, add)
 
+    MEDIA = {"이미지", "오디오", "동영상"}
+    def is_css_url(u):
+        return u.split("?")[0].lower().endswith(".css")
+
+    # --photos: 미디어만 남기고, CSS는 (배경 이미지 캐내려고) 분석용으로만 유지
+    if args.photos:
+        queue = [u for u in queue
+                 if categorize(u) in MEDIA or is_css_url(u)]
+
     # 저장 경로 결정 (--sort 여부에 따라)
     def dest(u, ctype=""):
         if args.sort:
             return sorted_path(out_dir, title, u, ctype)
         return local_path(out_dir, u)
 
-    # 3) HTML 저장
-    if args.sort:
-        html_path = os.path.join(out_dir, f"{title}.html")
-    else:
-        html_path = local_path(out_dir, url)
-        if os.path.isdir(html_path):
-            html_path = os.path.join(html_path, "index.html")
-    save(html_path, html_bytes)
+    # 3) HTML 저장 (--photos 모드에선 HTML 저장 안 함)
+    if not args.photos:
+        if args.sort:
+            html_path = os.path.join(out_dir, f"{title}.html")
+        else:
+            html_path = local_path(out_dir, url)
+            if os.path.isdir(html_path):
+                html_path = os.path.join(html_path, "index.html")
+        save(html_path, html_bytes)
 
-    if args.sort:
+    if args.photos:
+        where = f"{out_dir} (미디어만)"
+    elif args.sort:
         where = f"{out_dir}/{title}이미지, {title}오디오, {title}동영상 …"
     else:
         where = f"{out_dir}/{urlparse(url).netloc}"
+    tail = "" if args.photos else " + HTML"
     print(f"{C.DIM}발견한 소스 {len(queue)}개 · 저장 위치 {where}{C.R}\n")
 
     # 4) 동시 다운로드 (CSS는 내부 url() 추가 수집)
@@ -325,9 +341,12 @@ def main():
 
     def grab(u):
         data, ctype = fetch(u)
-        save(dest(u, ctype), data)
         is_css = "css" in ctype.lower() or u.split("?")[0].endswith(".css")
-        return u, len(data), (data if is_css else None)
+        # photos 모드에서 CSS는 분석만, 저장 X
+        saved = not (args.photos and is_css)
+        if saved:
+            save(dest(u, ctype), data)
+        return u, len(data), (data if is_css else None), saved
 
     with ThreadPoolExecutor(max_workers=args.jobs) as ex:
         futs = {ex.submit(grab, u): u for u in queue}
@@ -335,11 +354,14 @@ def main():
             u = futs[fut]
             short = u if len(u) <= 70 else u[:67] + "..."
             try:
-                _, size, css = fut.result()
-                ok += 1; total_bytes += size
-                print(f"  {C.GRN}✓{C.R} {short} {C.DIM}({human(size)}){C.R}")
+                _, size, css, saved = fut.result()
                 if css:
                     css_pending.append((u, css.decode("utf-8", "replace")))
+                if saved:
+                    ok += 1; total_bytes += size
+                    print(f"  {C.GRN}✓{C.R} {short} {C.DIM}({human(size)}){C.R}")
+                else:
+                    print(f"  {C.DIM}·{C.R} {short} {C.DIM}(CSS 분석){C.R}")
             except Exception as e:
                 fail += 1
                 print(f"  {C.RED}✗{C.R} {short} {C.DIM}({e}){C.R}")
@@ -353,15 +375,20 @@ def main():
     for css_url, text in css_pending:
         collect_from_css(text, css_url, seen, add2)
 
+    # photos 모드: CSS 속에서 찾은 것도 미디어만
+    if args.photos:
+        css_new = [u for u in css_new if categorize(u) in MEDIA]
+
     if css_new:
-        print(f"\n{C.DIM}CSS 안에서 {len(css_new)}개 더 발견 (폰트/배경 등){C.R}")
+        label = "(배경 이미지 등)" if args.photos else "(폰트/배경 등)"
+        print(f"\n{C.DIM}CSS 안에서 {len(css_new)}개 더 발견 {label}{C.R}")
         with ThreadPoolExecutor(max_workers=args.jobs) as ex:
             futs = {ex.submit(grab, u): u for u in css_new}
             for fut in as_completed(futs):
                 u = futs[fut]
                 short = u if len(u) <= 70 else u[:67] + "..."
                 try:
-                    _, size, _ = fut.result()
+                    _, size, _, saved = fut.result()
                     ok += 1; total_bytes += size
                     print(f"  {C.GRN}✓{C.R} {short} {C.DIM}({human(size)}){C.R}")
                 except Exception as e:
@@ -371,7 +398,7 @@ def main():
     # 6) 요약
     print(f"\n{C.B}{C.GRN}✔ 완료{C.R}  "
           f"성공 {C.GRN}{ok}{C.R} · 실패 {C.RED}{fail}{C.R} · "
-          f"총 {C.CYN}{human(total_bytes)}{C.R} + HTML")
+          f"총 {C.CYN}{human(total_bytes)}{C.R}{tail}")
     final = f"{out_dir}/{title}*" if args.sort \
         else os.path.join(out_dir, urlparse(url).netloc)
     print(f"{C.DIM}→ {final}{C.R}\n")
