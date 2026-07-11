@@ -25,7 +25,7 @@ python3 steal.py naver.com --sort          # 종류별 폴더로 정리
 
 | 옵션 | 설명 | 기본값 |
 |------|------|--------|
-| `--out <폴더>` | 저장 폴더 | `~/assets` |
+| `--out <폴더>` | 저장 폴더 | `~/Desktop/assets` |
 | `-j, --jobs <n>` | 동시 다운로드 수 | `8` |
 | `-s, --sort` | `(타이틀)이미지` / `(타이틀)오디오` / `(타이틀)동영상` 식으로 종류별 폴더에 분류 저장 | off |
 | `-p, --photos` | 사진·gif·비디오·오디오 같은 **미디어만** 저장 (CSS·JS·폰트·HTML 제외) | off |
@@ -54,15 +54,15 @@ steal example.com -c -p                    # 사이트 전체에서 이미지만
 기본 모드는 원본 사이트의 경로 구조를 그대로 보존합니다:
 
 ```
-~/assets/www.python.org/static/img/python-logo.png
+~/Desktop/assets/www.python.org/static/img/python-logo.png
 ```
 
 `--sort` 모드는 사이트 타이틀 + 종류별 폴더로 정리합니다:
 
 ```
-~/assets/Welcome to Python.org이미지/
-~/assets/Welcome to Python.org폰트/
-~/assets/Welcome to Python.org스크립트/
+~/Desktop/assets/Welcome to Python.org이미지/
+~/Desktop/assets/Welcome to Python.org폰트/
+~/Desktop/assets/Welcome to Python.org스크립트/
 ```
 
 ## 별칭 등록 (선택)

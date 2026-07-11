@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """
 steal — 웹페이지 주소를 넣으면 그 페이지가 불러오는 모든 소스를
-(HTML·CSS·JS·이미지·폰트 등) 통째로 긁어서 ~/assets 에 저장한다.
+(HTML·CSS·JS·이미지·폰트 등) 통째로 긁어서 ~/Desktop/assets 에 저장한다.
 
 의존성 없음(순수 표준 라이브러리). 단일 페이지만 긁는다(크롤링 X).
 
@@ -253,7 +253,7 @@ def print_help():
   {C.CYN}steal <주소> -j <숫자>{C.R}          동시 다운로드 수 조절
 
 {C.B}옵션{C.R}
-  {C.YEL}--out{C.R}       저장 폴더            {C.DIM}(기본: ~/assets){C.R}
+  {C.YEL}--out{C.R}       저장 폴더            {C.DIM}(기본: ~/Desktop/assets){C.R}
   {C.YEL}-j, --jobs{C.R}  동시 다운로드 수      {C.DIM}(기본: 8){C.R}
   {C.YEL}-s, --sort{C.R}  종류별 폴더로 나눠 저장 {C.DIM}((타이틀)이미지/오디오/동영상 …){C.R}
   {C.YEL}-p, --photos{C.R} 미디어만 가져오기      {C.DIM}(사진·gif·비디오·오디오, CSS·JS·폰트 제외){C.R}
@@ -291,7 +291,8 @@ def main():
         description="웹페이지의 모든 소스를 긁어 로컬에 저장한다 (단일 페이지).",
         add_help=False)
     ap.add_argument("url", help="긁을 페이지 주소")
-    ap.add_argument("--out", default="~/assets", help="저장 폴더 (기본: ~/assets)")
+    ap.add_argument("--out", default="~/Desktop/assets",
+                    help="저장 폴더 (기본: ~/Desktop/assets)")
     ap.add_argument("-j", "--jobs", type=int, default=8, help="동시 다운로드 수")
     ap.add_argument("-s", "--sort", action="store_true",
                     help="(타이틀)이미지/(타이틀)오디오/(타이틀)동영상 식으로 종류별 폴더에 저장")
