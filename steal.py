@@ -15,6 +15,7 @@ import gzip
 import os
 import re
 import sys
+import threading
 import zlib
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from html.parser import HTMLParser
@@ -54,6 +55,7 @@ class AssetParser(HTMLParser):
     def __init__(self):
         super().__init__()
         self.urls = set()
+        self.links = set()      # <a href> — 크롤링용 페이지 링크
         self.base = None
         self._in_style = False
         self._in_title = False
@@ -64,6 +66,8 @@ class AssetParser(HTMLParser):
         d = dict(attrs)
         if tag == "base" and d.get("href"):
             self.base = d["href"]
+        if tag == "a" and d.get("href"):
+            self.links.add(d["href"])
         if tag == "style":
             self._in_style = True
         if tag == "title":
@@ -194,6 +198,33 @@ def sorted_path(out_dir, title, url, ctype):
     return unique_path(os.path.join(folder, fname))
 
 
+# 크롤링 때 페이지로 취급하지 않을(따라가지 않을) 확장자
+NON_PAGE_EXT = {
+    "png", "jpg", "jpeg", "gif", "webp", "svg", "ico", "bmp", "avif",
+    "mp3", "wav", "ogg", "m4a", "aac", "flac", "mp4", "webm", "mov", "mkv",
+    "css", "js", "mjs", "json", "xml", "rss", "pdf", "zip", "gz", "tar",
+    "woff", "woff2", "ttf", "otf", "eot", "dmg", "exe", "csv", "txt",
+}
+
+
+def is_page_link(link_url, start_netloc):
+    """크롤링해서 따라갈 만한 '같은 도메인의 HTML 페이지' 링크인지."""
+    p = urlparse(link_url)
+    if p.scheme not in ("http", "https"):
+        return False
+    if p.netloc != start_netloc:          # 외부 도메인으로 안 나감
+        return False
+    ext = os.path.splitext(p.path)[1].lower().lstrip(".")
+    if ext in NON_PAGE_EXT:               # 이미지·pdf 등은 페이지 아님
+        return False
+    return True
+
+
+def strip_frag(u):
+    """#앵커 제거 — 같은 페이지 중복 크롤링 방지."""
+    return u.split("#", 1)[0]
+
+
 def collect_from_css(css_text, css_url, seen, add):
     """CSS 안의 url()·@import 를 따라가 폰트/이미지/서브 CSS까지 수집."""
     for m in CSS_URL_RE.findall(css_text):
@@ -226,6 +257,9 @@ def print_help():
   {C.YEL}-j, --jobs{C.R}  동시 다운로드 수      {C.DIM}(기본: 8){C.R}
   {C.YEL}-s, --sort{C.R}  종류별 폴더로 나눠 저장 {C.DIM}((타이틀)이미지/오디오/동영상 …){C.R}
   {C.YEL}-p, --photos{C.R} 미디어만 가져오기      {C.DIM}(사진·gif·비디오·오디오, CSS·JS·폰트 제외){C.R}
+  {C.YEL}-c, --crawl{C.R} 내부 링크 따라 여러 페이지 {C.DIM}(같은 도메인만){C.R}
+  {C.YEL}--depth{C.R}     크롤링 깊이            {C.DIM}(기본: 2){C.R}
+  {C.YEL}--max{C.R}       크롤링 최대 페이지 수   {C.DIM}(기본: 50){C.R}
   {C.YEL}help{C.R}        이 도움말 보기
 
 {C.B}예시{C.R}
@@ -233,6 +267,8 @@ def print_help():
   {C.DIM}$ steal https://naver.com --out ~/디자인참고{C.R}
   {C.DIM}$ steal example.com -j 16{C.R}
   {C.DIM}$ steal naver.com --sort        # 종류별 폴더로 정리{C.R}
+  {C.DIM}$ steal example.com -c --depth 2 --max 20   # 사이트 크롤링{C.R}
+  {C.DIM}$ steal example.com -c -p       # 사이트 전체 이미지만{C.R}
 
 {C.B}훔치는 것{C.R}
   HTML · CSS · JS · 이미지 · 폰트 · 아이콘 · 미디어
@@ -261,146 +297,169 @@ def main():
                     help="(타이틀)이미지/(타이틀)오디오/(타이틀)동영상 식으로 종류별 폴더에 저장")
     ap.add_argument("-p", "--photos", action="store_true",
                     help="사진·gif·비디오·오디오 같은 미디어만 골라 저장 (CSS·JS·폰트·HTML 제외)")
+    ap.add_argument("-c", "--crawl", action="store_true",
+                    help="내부 링크를 따라가며 여러 페이지를 긁는다 (같은 도메인만)")
+    ap.add_argument("--depth", type=int, default=2,
+                    help="크롤링 깊이 (기본: 2, -c 일 때만)")
+    ap.add_argument("--max", type=int, default=50, dest="max_pages",
+                    help="크롤링 최대 페이지 수 (기본: 50)")
     args = ap.parse_args()
 
-    url = args.url
-    if not urlparse(url).scheme:
-        url = "https://" + url
+    start_url = args.url
+    if not urlparse(start_url).scheme:
+        start_url = "https://" + start_url
     out_dir = os.path.expanduser(args.out)
-
-    print(f"\n{C.B}{C.MAG}🕵  훔치는 중:{C.R} {C.CYN}{url}{C.R}")
-
-    # 1) 메인 HTML
-    try:
-        html_bytes, _ = fetch(url)
-    except Exception as e:
-        print(f"{C.RED}✗ 페이지를 가져오지 못했어요: {e}{C.R}")
-        sys.exit(1)
-    html_text = html_bytes.decode("utf-8", "replace")
-
-    parser = AssetParser()
-    parser.feed(html_text)
-    base = urljoin(url, parser.base) if parser.base else url
-    title = safe_name(parser.title, fallback=urlparse(url).netloc)
-
-    # 2) 수집할 URL 집합 만들기
-    seen = set()
-    queue = []
-    def add(u):
-        if not u or u.startswith(("data:", "javascript:", "mailto:", "#", "about:")):
-            return
-        absu = urljoin(base, u)
-        if urlparse(absu).scheme not in ("http", "https"):
-            return
-        if absu not in seen:
-            seen.add(absu)
-            queue.append(absu)
-
-    for u in parser.urls:
-        add(u)
-    for blob in parser.style_blobs:
-        collect_from_css(blob, base, seen, add)
+    start_netloc = urlparse(start_url).netloc
 
     MEDIA = {"이미지", "오디오", "동영상"}
     def is_css_url(u):
         return u.split("?")[0].lower().endswith(".css")
 
-    # --photos: 미디어만 남기고, CSS는 (배경 이미지 캐내려고) 분석용으로만 유지
-    if args.photos:
-        queue = [u for u in queue
-                 if categorize(u) in MEDIA or is_css_url(u)]
-
-    # 저장 경로 결정 (--sort 여부에 따라)
-    def dest(u, ctype=""):
-        if args.sort:
-            return sorted_path(out_dir, title, u, ctype)
-        return local_path(out_dir, u)
-
-    # 3) HTML 저장 (--photos 모드에선 HTML 저장 안 함)
-    if not args.photos:
-        if args.sort:
-            html_path = os.path.join(out_dir, f"{title}.html")
-        else:
-            html_path = local_path(out_dir, url)
-            if os.path.isdir(html_path):
-                html_path = os.path.join(html_path, "index.html")
-        save(html_path, html_bytes)
-
-    if args.photos:
-        where = f"{out_dir} (미디어만)"
-    elif args.sort:
-        where = f"{out_dir}/{title}이미지, {title}오디오, {title}동영상 …"
-    else:
-        where = f"{out_dir}/{urlparse(url).netloc}"
+    # 페이지 사이에 공유되는 상태 (크롤링 시 중복 다운로드 방지)
+    seen = set()
+    stats = {"ok": 0, "fail": 0, "bytes": 0, "pages": 0}
+    lock = threading.Lock()
     tail = "" if args.photos else " + HTML"
-    print(f"{C.DIM}발견한 소스 {len(queue)}개 · 저장 위치 {where}{C.R}\n")
 
-    # 4) 동시 다운로드 (CSS는 내부 url() 추가 수집)
-    ok = 0; fail = 0; total_bytes = 0
-    css_pending = []
-
-    def grab(u):
+    def grab(u, title):
         data, ctype = fetch(u)
         is_css = "css" in ctype.lower() or u.split("?")[0].endswith(".css")
-        # photos 모드에서 CSS는 분석만, 저장 X
-        saved = not (args.photos and is_css)
+        saved = not (args.photos and is_css)   # photos 모드에서 CSS는 분석만
         if saved:
-            save(dest(u, ctype), data)
+            path = sorted_path(out_dir, title, u, ctype) if args.sort \
+                else local_path(out_dir, u)
+            save(path, data)
         return u, len(data), (data if is_css else None), saved
 
-    with ThreadPoolExecutor(max_workers=args.jobs) as ex:
-        futs = {ex.submit(grab, u): u for u in queue}
-        for fut in as_completed(futs):
-            u = futs[fut]
-            short = u if len(u) <= 70 else u[:67] + "..."
-            try:
-                _, size, css, saved = fut.result()
-                if css:
-                    css_pending.append((u, css.decode("utf-8", "replace")))
-                if saved:
-                    ok += 1; total_bytes += size
-                    print(f"  {C.GRN}✓{C.R} {short} {C.DIM}({human(size)}){C.R}")
-                else:
-                    print(f"  {C.DIM}·{C.R} {short} {C.DIM}(CSS 분석){C.R}")
-            except Exception as e:
-                fail += 1
-                print(f"  {C.RED}✗{C.R} {short} {C.DIM}({e}){C.R}")
-
-    # 5) CSS 내부에서 새로 발견된 폰트/이미지 2차 수집
-    css_new = []
-    def add2(u):
-        absu = urljoin(base, u)
-        if absu.startswith(("http://", "https://")) and absu not in seen:
-            seen.add(absu); css_new.append(absu)
-    for css_url, text in css_pending:
-        collect_from_css(text, css_url, seen, add2)
-
-    # photos 모드: CSS 속에서 찾은 것도 미디어만
-    if args.photos:
-        css_new = [u for u in css_new if categorize(u) in MEDIA]
-
-    if css_new:
-        label = "(배경 이미지 등)" if args.photos else "(폰트/배경 등)"
-        print(f"\n{C.DIM}CSS 안에서 {len(css_new)}개 더 발견 {label}{C.R}")
+    def run_batch(urls, title, css_pending):
         with ThreadPoolExecutor(max_workers=args.jobs) as ex:
-            futs = {ex.submit(grab, u): u for u in css_new}
+            futs = {ex.submit(grab, u, title): u for u in urls}
             for fut in as_completed(futs):
                 u = futs[fut]
-                short = u if len(u) <= 70 else u[:67] + "..."
+                short = u if len(u) <= 66 else u[:63] + "..."
                 try:
-                    _, size, _, saved = fut.result()
-                    ok += 1; total_bytes += size
-                    print(f"  {C.GRN}✓{C.R} {short} {C.DIM}({human(size)}){C.R}")
+                    _, size, css, saved = fut.result()
+                    if css is not None:
+                        css_pending.append((u, css.decode("utf-8", "replace")))
+                    if saved:
+                        with lock:
+                            stats["ok"] += 1; stats["bytes"] += size
+                        print(f"  {C.GRN}✓{C.R} {short} {C.DIM}({human(size)}){C.R}")
+                    else:
+                        print(f"  {C.DIM}·{C.R} {short} {C.DIM}(CSS 분석){C.R}")
                 except Exception as e:
-                    fail += 1
+                    with lock:
+                        stats["fail"] += 1
                     print(f"  {C.RED}✗{C.R} {short} {C.DIM}({e}){C.R}")
 
-    # 6) 요약
-    print(f"\n{C.B}{C.GRN}✔ 완료{C.R}  "
-          f"성공 {C.GRN}{ok}{C.R} · 실패 {C.RED}{fail}{C.R} · "
-          f"총 {C.CYN}{human(total_bytes)}{C.R}{tail}")
-    final = f"{out_dir}/{title}*" if args.sort \
-        else os.path.join(out_dir, urlparse(url).netloc)
+    def process_page(page_url):
+        """한 페이지를 긁고, 발견한 내부 링크(같은 도메인 HTML)를 돌려준다."""
+        try:
+            html_bytes, _ = fetch(page_url)
+        except Exception as e:
+            print(f"{C.RED}✗ 페이지 실패:{C.R} {page_url} {C.DIM}({e}){C.R}")
+            return []
+        html_text = html_bytes.decode("utf-8", "replace")
+        parser = AssetParser()
+        parser.feed(html_text)
+        base = urljoin(page_url, parser.base) if parser.base else page_url
+        title = safe_name(parser.title, fallback=start_netloc)
+
+        local_q = []
+        def add(u):
+            if not u or u.startswith(("data:", "javascript:", "mailto:",
+                                      "#", "about:", "tel:")):
+                return
+            absu = urljoin(base, u)
+            if urlparse(absu).scheme not in ("http", "https"):
+                return
+            with lock:
+                if absu in seen:
+                    return
+                seen.add(absu)
+            local_q.append(absu)
+        for u in parser.urls:
+            add(u)
+        for blob in parser.style_blobs:
+            collect_from_css(blob, base, seen, add)
+
+        if args.photos:
+            local_q = [u for u in local_q
+                       if categorize(u) in MEDIA or is_css_url(u)]
+
+        # HTML 저장 (photos 모드 제외)
+        if not args.photos:
+            if args.sort:
+                slug = urlparse(page_url).path.strip("/").replace("/", "_")
+                name = f"{title}__{safe_name(slug)}.html" if slug else f"{title}.html"
+                html_path = os.path.join(out_dir, name)
+            else:
+                html_path = local_path(out_dir, page_url)
+                if os.path.isdir(html_path):
+                    html_path = os.path.join(html_path, "index.html")
+            save(html_path, html_bytes)
+
+        print(f"\n{C.B}{C.MAG}🕵 {C.R}{C.CYN}{page_url}{C.R} "
+              f"{C.DIM}· 소스 {len(local_q)}개{C.R}")
+
+        css_pending = []
+        run_batch(local_q, title, css_pending)
+
+        # CSS 내부 2차 수집
+        css_new = []
+        def add2(u):
+            absu = urljoin(base, u)
+            if not absu.startswith(("http://", "https://")):
+                return
+            with lock:
+                if absu in seen:
+                    return
+                seen.add(absu)
+            css_new.append(absu)
+        for css_url, text in css_pending:
+            collect_from_css(text, css_url, seen, add2)
+        if args.photos:
+            css_new = [u for u in css_new if categorize(u) in MEDIA]
+        if css_new:
+            run_batch(css_new, title, [])
+
+        with lock:
+            stats["pages"] += 1
+
+        # 크롤링용 내부 링크
+        links = []
+        for l in parser.links:
+            absu = strip_frag(urljoin(base, l))
+            if is_page_link(absu, start_netloc):
+                links.append(absu)
+        return links
+
+    banner = f"\n{C.B}{C.MAG}🕵  훔치는 중:{C.R} {C.CYN}{start_url}{C.R}"
+    if args.crawl:
+        banner += f" {C.DIM}(크롤링 깊이 {args.depth} · 최대 {args.max_pages}p){C.R}"
+    print(banner)
+
+    if args.crawl:
+        visited = {strip_frag(start_url)}
+        frontier = [(start_url, 0)]
+        while frontier and stats["pages"] < args.max_pages:
+            page_url, depth = frontier.pop(0)
+            links = process_page(page_url)
+            if depth < args.depth:
+                for l in links:
+                    if l not in visited and \
+                            len(visited) < args.max_pages:
+                        visited.add(l)
+                        frontier.append((l, depth + 1))
+    else:
+        process_page(start_url)
+
+    # 요약
+    pages_note = f"{C.MAG}{stats['pages']}페이지{C.R} · " if args.crawl else ""
+    print(f"\n{C.B}{C.GRN}✔ 완료{C.R}  {pages_note}"
+          f"성공 {C.GRN}{stats['ok']}{C.R} · 실패 {C.RED}{stats['fail']}{C.R} · "
+          f"총 {C.CYN}{human(stats['bytes'])}{C.R}{tail}")
+    final = out_dir if args.sort else os.path.join(out_dir, start_netloc)
     print(f"{C.DIM}→ {final}{C.R}\n")
 
 
