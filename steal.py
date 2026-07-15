@@ -225,6 +225,56 @@ def strip_frag(u):
     return u.split("#", 1)[0]
 
 
+SITEMAP_LOC_RE = re.compile(r"<loc>\s*(.*?)\s*</loc>", re.I | re.S)
+
+
+def discover_sitemap(start_url, netloc, limit=1000):
+    """robots.txt + sitemap.xml 을 읽어 같은 도메인의 모든 페이지 URL을 모은다.
+    사이트가 스스로 공개한 목록만 사용 (추측·스캔 안 함)."""
+    scheme = urlparse(start_url).scheme or "https"
+    root = f"{scheme}://{netloc}"
+    sitemaps = []
+
+    # 1) robots.txt 안의 Sitemap: 줄
+    try:
+        raw, _ = fetch(root + "/robots.txt", timeout=15)
+        for line in raw.decode("utf-8", "replace").splitlines():
+            if line.lower().startswith("sitemap:"):
+                sitemaps.append(line.split(":", 1)[1].strip())
+    except Exception:
+        pass
+    # 2) 기본 위치도 시도
+    sitemaps.append(root + "/sitemap.xml")
+
+    pages = []
+    done = set()
+    def walk(sm_url, depth=0):
+        if depth > 3 or sm_url in done or len(pages) >= limit:
+            return
+        done.add(sm_url)
+        try:
+            raw, _ = fetch(sm_url, timeout=20)
+        except Exception:
+            return
+        for loc in SITEMAP_LOC_RE.findall(raw.decode("utf-8", "replace")):
+            loc = loc.strip()
+            if not loc:
+                continue
+            if loc.split("?")[0].lower().endswith(".xml"):
+                walk(loc, depth + 1)          # sitemap 인덱스 → 하위 sitemap
+            elif urlparse(loc).netloc == netloc and len(pages) < limit:
+                pages.append(loc)
+    for sm in sitemaps:
+        walk(sm)
+
+    # 중복 제거(순서 유지)
+    seen_p, uniq = set(), []
+    for p in pages:
+        if p not in seen_p:
+            seen_p.add(p); uniq.append(p)
+    return uniq
+
+
 def collect_from_css(css_text, css_url, seen, add):
     """CSS 안의 url()·@import 를 따라가 폰트/이미지/서브 CSS까지 수집."""
     for m in CSS_URL_RE.findall(css_text):
@@ -260,6 +310,8 @@ def print_help():
   {C.YEL}-c, --crawl{C.R} 내부 링크 따라 여러 페이지 {C.DIM}(같은 도메인만){C.R}
   {C.YEL}--depth{C.R}     크롤링 깊이            {C.DIM}(기본: 2){C.R}
   {C.YEL}--max{C.R}       크롤링 최대 페이지 수   {C.DIM}(기본: 50){C.R}
+  {C.YEL}--only{C.R}      특정 확장자만 긁기      {C.DIM}(예: --only pdf,zip,mp3){C.R}
+  {C.YEL}--sitemap, -sm{C.R} 사이트의 모든 페이지 긁기 {C.DIM}(robots.txt+sitemap.xml 활용){C.R}
   {C.YEL}help{C.R}        이 도움말 보기
 
 {C.B}예시{C.R}
@@ -269,10 +321,15 @@ def print_help():
   {C.DIM}$ steal naver.com --sort        # 종류별 폴더로 정리{C.R}
   {C.DIM}$ steal example.com -c --depth 2 --max 20   # 사이트 크롤링{C.R}
   {C.DIM}$ steal example.com -c -p       # 사이트 전체 이미지만{C.R}
+  {C.DIM}$ steal example.com --only pdf  # PDF만{C.R}
+  {C.DIM}$ steal example.com -c --only pdf   # 사이트 전체 PDF만 싹{C.R}
+  {C.DIM}$ steal example.com --sitemap       # 공개된 모든 페이지{C.R}
+  {C.DIM}$ steal example.com --sitemap --only pdf   # 전 페이지 PDF 싹{C.R}
 
 {C.B}훔치는 것{C.R}
   HTML · CSS · JS · 이미지 · 폰트 · 아이콘 · 미디어
   {C.DIM}+ CSS 안의 url()/@import 까지 파고들어 폰트·배경까지 챙김{C.R}
+  {C.DIM}+ <a href>로 링크된 파일(PDF·zip·문서·mp3 등)도 기본으로 수집{C.R}
   {C.DIM}+ 원본 경로 구조를 그대로 보존해서 저장{C.R}
 
 {C.DIM}단일 페이지만 긁습니다 (링크 타고 크롤링 X).{C.R}
@@ -304,7 +361,13 @@ def main():
                     help="크롤링 깊이 (기본: 2, -c 일 때만)")
     ap.add_argument("--max", type=int, default=50, dest="max_pages",
                     help="크롤링 최대 페이지 수 (기본: 50)")
-    args = ap.parse_args()
+    ap.add_argument("--only", default=None, metavar="확장자",
+                    help="특정 확장자만 긁기 (쉼표로 여러 개: --only pdf,zip,mp3)")
+    ap.add_argument("--sitemap", action="store_true",
+                    help="robots.txt + sitemap.xml 을 읽어 사이트가 공개한 모든 페이지를 긁는다")
+    # argparse 는 -sm 을 -s -m 으로 오해하니, 파싱 전에 -sm → --sitemap 으로 바꿔준다
+    argv2 = ["--sitemap" if a == "-sm" else a for a in sys.argv[1:]]
+    args = ap.parse_args(argv2)
 
     start_url = args.url
     if not urlparse(start_url).scheme:
@@ -315,17 +378,36 @@ def main():
     MEDIA = {"이미지", "오디오", "동영상"}
     def is_css_url(u):
         return u.split("?")[0].lower().endswith(".css")
+    def ext_of(u):
+        return os.path.splitext(urlparse(u).path)[1].lower().lstrip(".")
+
+    # --only: 원하는 확장자 집합
+    only_exts = None
+    if args.only:
+        only_exts = {e.strip().lstrip("*.").lower()
+                     for e in args.only.split(",") if e.strip()}
+
+    def wanted(u):
+        """이 URL을 실제로 저장할지 (필터 통과 여부)."""
+        if only_exts is not None:
+            return ext_of(u) in only_exts
+        if args.photos:
+            return categorize(u) in MEDIA
+        return True
+
+    # HTML 페이지 저장은 아무 필터도 없을 때만
+    save_html = not args.photos and only_exts is None
 
     # 페이지 사이에 공유되는 상태 (크롤링 시 중복 다운로드 방지)
     seen = set()
     stats = {"ok": 0, "fail": 0, "bytes": 0, "pages": 0}
     lock = threading.Lock()
-    tail = "" if args.photos else " + HTML"
+    tail = " + HTML" if save_html else ""
 
     def grab(u, title):
         data, ctype = fetch(u)
         is_css = "css" in ctype.lower() or u.split("?")[0].endswith(".css")
-        saved = not (args.photos and is_css)   # photos 모드에서 CSS는 분석만
+        saved = wanted(u)      # 필터 미통과(예: 분석용 CSS)면 저장 안 함
         if saved:
             path = sorted_path(out_dir, title, u, ctype) if args.sort \
                 else local_path(out_dir, u)
@@ -383,13 +465,21 @@ def main():
             add(u)
         for blob in parser.style_blobs:
             collect_from_css(blob, base, seen, add)
+        # <a href> 로 걸린 파일들(PDF·zip·문서·mp3 등)도 기본으로 수집 (같은 도메인)
+        for l in parser.links:
+            absu = strip_frag(urljoin(base, l))
+            p = urlparse(absu)
+            if p.netloc != start_netloc:
+                continue
+            ext = os.path.splitext(p.path)[1].lower().lstrip(".")
+            if ext and ext in NON_PAGE_EXT:   # 확장자 있는 '파일' 링크만 (HTML 페이지 제외)
+                add(absu)
 
-        if args.photos:
-            local_q = [u for u in local_q
-                       if categorize(u) in MEDIA or is_css_url(u)]
+        # 필터링: 원하는 것만 남김. CSS는 (안의 자산 캐내려고) 항상 가져와 분석.
+        local_q = [u for u in local_q if wanted(u) or is_css_url(u)]
 
-        # HTML 저장 (photos 모드 제외)
-        if not args.photos:
+        # HTML 저장 (필터 없을 때만)
+        if save_html:
             if args.sort:
                 slug = urlparse(page_url).path.strip("/").replace("/", "_")
                 name = f"{title}__{safe_name(slug)}.html" if slug else f"{title}.html"
@@ -419,8 +509,7 @@ def main():
             css_new.append(absu)
         for css_url, text in css_pending:
             collect_from_css(text, css_url, seen, add2)
-        if args.photos:
-            css_new = [u for u in css_new if categorize(u) in MEDIA]
+        css_new = [u for u in css_new if wanted(u)]
         if css_new:
             run_batch(css_new, title, [])
 
@@ -435,18 +524,33 @@ def main():
                 links.append(absu)
         return links
 
+    # sitemap 모드도 여러 페이지를 도니까 크롤링 루프를 탄다.
+    # -c 없이 --sitemap 만 주면 sitemap 목록만 긁고 링크는 더 안 따라감(깊이 0).
+    crawl_mode = args.crawl or args.sitemap
+    eff_depth = args.depth if args.crawl else 0
+
     banner = f"\n{C.B}{C.MAG}🕵  훔치는 중:{C.R} {C.CYN}{start_url}{C.R}"
     if args.crawl:
         banner += f" {C.DIM}(크롤링 깊이 {args.depth} · 최대 {args.max_pages}p){C.R}"
+    elif args.sitemap:
+        banner += f" {C.DIM}(sitemap · 최대 {args.max_pages}p){C.R}"
     print(banner)
 
-    if args.crawl:
+    if crawl_mode:
         visited = {strip_frag(start_url)}
         frontier = [(start_url, 0)]
+        # sitemap/robots 에서 공개된 URL 을 프런티어에 미리 채운다
+        if args.sitemap:
+            sm_pages = discover_sitemap(start_url, start_netloc, args.max_pages)
+            print(f"{C.DIM}sitemap/robots 에서 {len(sm_pages)}개 URL 발견{C.R}")
+            for u in sm_pages:
+                su = strip_frag(u)
+                if su not in visited and len(visited) < args.max_pages:
+                    visited.add(su); frontier.append((su, 0))
         while frontier and stats["pages"] < args.max_pages:
             page_url, depth = frontier.pop(0)
             links = process_page(page_url)
-            if depth < args.depth:
+            if depth < eff_depth:
                 for l in links:
                     if l not in visited and \
                             len(visited) < args.max_pages:
@@ -456,7 +560,7 @@ def main():
         process_page(start_url)
 
     # 요약
-    pages_note = f"{C.MAG}{stats['pages']}페이지{C.R} · " if args.crawl else ""
+    pages_note = f"{C.MAG}{stats['pages']}페이지{C.R} · " if crawl_mode else ""
     print(f"\n{C.B}{C.GRN}✔ 완료{C.R}  {pages_note}"
           f"성공 {C.GRN}{stats['ok']}{C.R} · 실패 {C.RED}{stats['fail']}{C.R} · "
           f"총 {C.CYN}{human(stats['bytes'])}{C.R}{tail}")

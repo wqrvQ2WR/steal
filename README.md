@@ -32,9 +32,31 @@ python3 steal.py naver.com --sort          # 종류별 폴더로 정리
 | `-c, --crawl` | 내부 링크를 따라가며 **여러 페이지**를 긁는다 (같은 도메인만) | off |
 | `--depth <n>` | 크롤링 깊이 | `2` |
 | `--max <n>` | 크롤링 최대 페이지 수 | `50` |
+| `--only <확장자>` | 특정 확장자만 긁기 (쉼표로 여러 개: `--only pdf,zip,mp3`) | off |
+| `--sitemap`, `-sm` | robots.txt + sitemap.xml 을 읽어 사이트가 공개한 **모든 페이지**를 긁는다 | off |
 | `help` | 도움말 | |
 
 `-p`는 CSS를 저장하진 않지만 분석해서 배경 이미지까지 캐냅니다. `-p -s`로 조합하면 미디어만 종류별 폴더에 정리됩니다.
+
+기본 모드는 HTML 태그·CSS가 참조하는 자산뿐 아니라 **`<a href>`로 링크된 파일**(PDF·zip·문서·mp3 등, 같은 도메인)도 함께 받습니다.
+
+## 특정 파일만 (`--only`)
+
+```bash
+steal example.com --only pdf          # 이 페이지의 PDF만
+steal example.com -c --only pdf       # 사이트 크롤링하며 PDF만 싹
+steal example.com --only mp3,wav      # 오디오만
+```
+
+## 사이트 전체 (`--sitemap` / `-sm`)
+
+`robots.txt`와 `sitemap.xml`을 읽어 사이트가 공개한 URL을 전부 긁습니다. 링크가 안 걸린 페이지도 sitemap에만 있으면 찾아냅니다. (사이트가 sitemap을 공개해야 작동)
+
+```bash
+steal example.com -sm                 # 공개된 모든 페이지
+steal example.com -sm --only pdf      # 전 페이지에서 PDF만
+steal example.com -sm -c              # sitemap + 링크 크롤링까지
+```
 
 ## 크롤링 (`-c`)
 
