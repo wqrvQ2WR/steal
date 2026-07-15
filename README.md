@@ -68,8 +68,22 @@ steal note.trickcal.com --sw          # 앱 자산 전체
 steal note.trickcal.com --sw --only webp   # 이미지(webp)만
 ```
 
+**실제 예시 — 트릭컬 노트 (`note.trickcal.com`)**
+
+sitemap도 없고 화면에 링크도 거의 없는 PWA 게임 도구지만, `--sw` 한 줄로 서비스워커가 캐시하는 자산 전체를 받았습니다:
+
+```
+$ steal note.trickcal.com --sw
+🕵  훔치는 중: https://note.trickcal.com (서비스워커 precache)
+sw.js precache 에서 164개 발견
+...
+✔ 완료  성공 194 · 실패 2 · 총 10.4MB + HTML
+```
+
+Background·UI·assets·fonts·AppImages 폴더에 총 195개 파일(약 10MB)을 한 번에 수집.
+
 - 사이트가 서비스워커(PWA)를 써야 작동합니다.
-- 단, JS가 **런타임에 외부 CDN에서 동적으로** 불러오는 파일(데이터 기반 파일명 등)은 precache에 없으면 잡히지 않습니다.
+- 단, JS가 **런타임에 외부 CDN에서 동적으로** 불러오는 파일(데이터 기반 파일명 등)은 precache에 없으면 잡히지 않습니다. (예: `cdn.note.trickcal.com`의 캐릭터·아이템 이미지)
 
 ## 크롤링 (`-c`)
 
