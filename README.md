@@ -34,6 +34,7 @@ python3 steal.py naver.com --sort          # 종류별 폴더로 정리
 | `--max <n>` | 크롤링 최대 페이지 수 | `50` |
 | `--only <확장자>` | 특정 확장자만 긁기 (쉼표로 여러 개: `--only pdf,zip,mp3`) | off |
 | `--sitemap`, `-sm` | robots.txt + sitemap.xml 을 읽어 사이트가 공개한 **모든 페이지**를 긁는다 | off |
+| `--sw` | 서비스워커(sw.js) precache 목록으로 **PWA 앱 자산 전체**를 긁는다 | off |
 | `help` | 도움말 | |
 
 `-p`는 CSS를 저장하진 않지만 분석해서 배경 이미지까지 캐냅니다. `-p -s`로 조합하면 미디어만 종류별 폴더에 정리됩니다.
@@ -57,6 +58,18 @@ steal example.com -sm                 # 공개된 모든 페이지
 steal example.com -sm --only pdf      # 전 페이지에서 PDF만
 steal example.com -sm -c              # sitemap + 링크 크롤링까지
 ```
+
+## PWA 앱 통째로 (`--sw`)
+
+sitemap이 없는 **PWA(게임/앱류)** 사이트는 서비스워커(`sw.js`)가 캐시하는 파일 목록(precache manifest)에 자산 전체가 들어있습니다. `--sw`는 이 목록을 읽어 UI·이미지·폰트·JS·CSS를 통째로 받습니다.
+
+```bash
+steal note.trickcal.com --sw          # 앱 자산 전체
+steal note.trickcal.com --sw --only webp   # 이미지(webp)만
+```
+
+- 사이트가 서비스워커(PWA)를 써야 작동합니다.
+- 단, JS가 **런타임에 외부 CDN에서 동적으로** 불러오는 파일(데이터 기반 파일명 등)은 precache에 없으면 잡히지 않습니다.
 
 ## 크롤링 (`-c`)
 

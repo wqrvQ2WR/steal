@@ -275,6 +275,60 @@ def discover_sitemap(start_url, netloc, limit=1000):
     return uniq
 
 
+# sw.js precache 항목의 url 값 (Workbox/Vite-PWA 형태)
+SW_URL_RE = re.compile(r'(?:\burl|"url")\s*:\s*"([^"]+)"')
+SW_EXT_RE = re.compile(
+    r'"([A-Za-z0-9_\-./%]+\.(?:webp|png|jpe?g|gif|svg|ico|avif|otf|ttf|'
+    r'woff2?|eot|json|js|css|mp3|wav|webmanifest|html|htm))"', re.I)
+
+
+def discover_sw(start_url, netloc, limit=3000):
+    """서비스워커(sw.js)의 precache manifest 를 읽어 캐시 대상 URL을 전부 모은다.
+    PWA 앱은 sitemap 이 없어도 이 목록에 자산 전체가 들어있다."""
+    scheme = urlparse(start_url).scheme or "https"
+    root = f"{scheme}://{netloc}"
+
+    # registerSW.js 에서 실제 sw 경로 찾기 (없으면 /sw.js 기본)
+    sw_paths = []
+    try:
+        raw, _ = fetch(root + "/registerSW.js", timeout=15)
+        m = re.search(r'register\(\s*[\'"]([^\'"]+)[\'"]',
+                      raw.decode("utf-8", "replace"))
+        if m:
+            sw_paths.append(m.group(1))
+    except Exception:
+        pass
+    for cand in ("/sw.js", "/service-worker.js"):
+        if cand not in sw_paths:
+            sw_paths.append(cand)
+
+    found, done = [], set()
+    for sp in sw_paths:
+        sw_url = urljoin(root + "/", sp)
+        if sw_url in done:
+            continue
+        done.add(sw_url)
+        try:
+            raw, _ = fetch(sw_url, timeout=20)
+        except Exception:
+            continue
+        text = raw.decode("utf-8", "replace")
+        for rel in SW_URL_RE.findall(text):
+            found.append(rel)
+        for rel in SW_EXT_RE.findall(text):
+            found.append(rel)
+
+    # 절대경로화 + 같은 도메인만 + 중복 제거
+    seen_u, uniq = set(), []
+    for rel in found:
+        absu = urljoin(root + "/", rel)
+        if urlparse(absu).netloc != netloc:
+            continue
+        if absu not in seen_u and len(uniq) < limit:
+            seen_u.add(absu); uniq.append(absu)
+    return uniq
+
+
 def collect_from_css(css_text, css_url, seen, add):
     """CSS 안의 url()·@import 를 따라가 폰트/이미지/서브 CSS까지 수집."""
     for m in CSS_URL_RE.findall(css_text):
@@ -312,6 +366,7 @@ def print_help():
   {C.YEL}--max{C.R}       크롤링 최대 페이지 수   {C.DIM}(기본: 50){C.R}
   {C.YEL}--only{C.R}      특정 확장자만 긁기      {C.DIM}(예: --only pdf,zip,mp3){C.R}
   {C.YEL}--sitemap, -sm{C.R} 사이트의 모든 페이지 긁기 {C.DIM}(robots.txt+sitemap.xml 활용){C.R}
+  {C.YEL}--sw{C.R}        PWA 앱 자산 전체 긁기   {C.DIM}(서비스워커 sw.js precache 활용){C.R}
   {C.YEL}help{C.R}        이 도움말 보기
 
 {C.B}예시{C.R}
@@ -365,6 +420,8 @@ def main():
                     help="특정 확장자만 긁기 (쉼표로 여러 개: --only pdf,zip,mp3)")
     ap.add_argument("--sitemap", action="store_true",
                     help="robots.txt + sitemap.xml 을 읽어 사이트가 공개한 모든 페이지를 긁는다")
+    ap.add_argument("--sw", action="store_true",
+                    help="서비스워커(sw.js) precache 목록으로 PWA 앱 자산 전체를 긁는다")
     # argparse 는 -sm 을 -s -m 으로 오해하니, 파싱 전에 -sm → --sitemap 으로 바꿔준다
     argv2 = ["--sitemap" if a == "-sm" else a for a in sys.argv[1:]]
     args = ap.parse_args(argv2)
@@ -524,16 +581,21 @@ def main():
                 links.append(absu)
         return links
 
-    # sitemap 모드도 여러 페이지를 도니까 크롤링 루프를 탄다.
-    # -c 없이 --sitemap 만 주면 sitemap 목록만 긁고 링크는 더 안 따라감(깊이 0).
-    crawl_mode = args.crawl or args.sitemap
+    # sitemap/sw 모드도 여러 페이지를 도니까 크롤링 루프를 탄다.
+    # -c 없이 주면 그 목록만 긁고 링크는 더 안 따라감(깊이 0).
+    crawl_mode = args.crawl or args.sitemap or args.sw
     eff_depth = args.depth if args.crawl else 0
+
+    def is_html_url(u):
+        return ext_of(u) in ("", "html", "htm")
 
     banner = f"\n{C.B}{C.MAG}🕵  훔치는 중:{C.R} {C.CYN}{start_url}{C.R}"
     if args.crawl:
         banner += f" {C.DIM}(크롤링 깊이 {args.depth} · 최대 {args.max_pages}p){C.R}"
     elif args.sitemap:
         banner += f" {C.DIM}(sitemap · 최대 {args.max_pages}p){C.R}"
+    elif args.sw:
+        banner += f" {C.DIM}(서비스워커 precache){C.R}"
     print(banner)
 
     if crawl_mode:
@@ -544,6 +606,34 @@ def main():
             sm_pages = discover_sitemap(start_url, start_netloc, args.max_pages)
             print(f"{C.DIM}sitemap/robots 에서 {len(sm_pages)}개 URL 발견{C.R}")
             for u in sm_pages:
+                su = strip_frag(u)
+                if su not in visited and len(visited) < args.max_pages:
+                    visited.add(su); frontier.append((su, 0))
+        # 서비스워커 precache: 자산은 바로 받고, HTML 페이지는 프런티어에 넣는다
+        if args.sw:
+            sw_urls = discover_sw(start_url, start_netloc)
+            print(f"{C.DIM}sw.js precache 에서 {len(sw_urls)}개 발견{C.R}")
+            sw_assets = [u for u in sw_urls if not is_html_url(u)]
+            sw_pages = [u for u in sw_urls if is_html_url(u)]
+            dl = []
+            for u in sw_assets:
+                if u not in seen and (wanted(u) or is_css_url(u)):
+                    seen.add(u); dl.append(u)
+            if dl:
+                print(f"\n{C.B}{C.MAG}🕵 {C.R}{C.DIM}precache 자산 {len(dl)}개 받는 중{C.R}")
+                _cssp = []
+                run_batch(dl, start_netloc, _cssp)
+                css_new = []
+                def sw_add2(u, _base):
+                    absu = urljoin(_base, u)
+                    if absu.startswith(("http://", "https://")) and absu not in seen:
+                        seen.add(absu); css_new.append(absu)
+                for cu, txt in _cssp:
+                    collect_from_css(txt, cu, seen, lambda u, b=cu: sw_add2(u, b))
+                css_new = [u for u in css_new if wanted(u)]
+                if css_new:
+                    run_batch(css_new, start_netloc, [])
+            for u in sw_pages:
                 su = strip_frag(u)
                 if su not in visited and len(visited) < args.max_pages:
                     visited.add(su); frontier.append((su, 0))
