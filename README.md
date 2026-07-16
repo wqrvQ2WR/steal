@@ -35,6 +35,9 @@ python3 steal.py naver.com --sort          # 종류별 폴더로 정리
 | `--only <확장자>` | 특정 확장자만 긁기 (쉼표로 여러 개: `--only pdf,zip,mp3`) | off |
 | `--sitemap`, `-sm` | robots.txt + sitemap.xml 을 읽어 사이트가 공개한 **모든 페이지**를 긁는다 | off |
 | `--sw` | 서비스워커(sw.js) precache 목록으로 **PWA 앱 자산 전체**를 긁는다 | off |
+| `--data <파일>` | 데이터 JSON 에서 자산 ID 추출 → 폴더 자동탐지 → 전량 다운로드 (로그인은 사용자) | off |
+| `--url <템플릿>` | 자산 URL 템플릿(`{id}`·`{folder}`), 여러 번 지정 가능 (`--data` 용) | |
+| `--folders <목록>` | `{folder}` 후보 (쉼표 구분, `--data` 용) | |
 | `help` | 도움말 | |
 
 `-p`는 CSS를 저장하진 않지만 분석해서 배경 이미지까지 캐냅니다. `-p -s`로 조합하면 미디어만 종류별 폴더에 정리됩니다.
@@ -83,7 +86,33 @@ sw.js precache 에서 164개 발견
 Background·UI·assets·fonts·AppImages 폴더에 총 195개 파일(약 10MB)을 한 번에 수집.
 
 - 사이트가 서비스워커(PWA)를 써야 작동합니다.
-- 단, JS가 **런타임에 외부 CDN에서 동적으로** 불러오는 파일(데이터 기반 파일명 등)은 precache에 없으면 잡히지 않습니다. (예: `cdn.note.trickcal.com`의 캐릭터·아이템 이미지)
+- 단, JS가 **런타임에 외부 CDN에서 동적으로** 불러오는 파일(데이터 기반 파일명 등)은 precache에 없으면 잡히지 않습니다. → 그건 아래 `--data` 모드로.
+
+## 로그인 벽 뒤의 자산 (`--data`)
+
+파일명이 **로그인 후 받아오는 데이터(JSON)로 조합**되는 사이트(게임 도구 등)의 자산을 받는 모드. **로그인·데이터 확보는 당신이**, 그 뒤 자동화는 steal이 합니다.
+
+**1. 데이터 확보 (당신):** 로그인된 브라우저에서 개발자도구 콘솔을 열고, 데이터 API를 fetch해 JSON으로 저장 — 주소창 직접 접근은 CORS로 막히므로 콘솔 fetch를 씁니다.
+
+```js
+fetch('https://api.site.com/data',{credentials:'include'})
+  .then(r=>r.text()).then(t=>{const a=document.createElement('a');
+  a.href=URL.createObjectURL(new Blob([t]));a.download='data.json';a.click();});
+```
+
+**2. steal 에 넘기기:** URL 템플릿(`{id}`·`{folder}`)과 폴더 후보를 주면, JSON에서 자산 ID를 뽑아 **필드별로 어느 폴더인지 자동 탐지**하고 전량 다운로드합니다.
+
+```bash
+steal --data data.json \
+  --url "https://cdn.site.com/{folder}/{id}.webp" \
+  --url "https://site.com/{folder}/{id}.webp" \
+  --folders EquipIcons,SkillIcons,Materials,Hero
+```
+
+- `--url` 은 여러 번 줄 수 있고(도메인 폴백), `{folder}` 는 `--folders` 후보로 치환됩니다.
+- **응답이 진짜 파일인지 검증**합니다 — SPA가 아무 경로에나 200(index.html)을 돌려줘도 걸러냅니다.
+- 한 필드가 여러 폴더에 흩어져 있어도, 못 받은 건 **다른 후보로 폴백**해 재시도합니다.
+- `--id-pattern` 으로 자산 ID로 볼 문자열 패턴을 조정할 수 있습니다(기본: 18자 이상 영숫자 토큰).
 
 ## 크롤링 (`-c`)
 

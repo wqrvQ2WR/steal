@@ -12,6 +12,7 @@ steal — 웹페이지 주소를 넣으면 그 페이지가 불러오는 모든 
 
 import argparse
 import gzip
+import json
 import os
 import re
 import sys
@@ -347,6 +348,138 @@ def human(n):
     return f"{n:.1f}TB"
 
 
+def data_mode(args):
+    """로그인해서 받은 데이터 JSON 에서 자산 ID를 뽑아, URL 템플릿으로
+    각 필드가 어느 폴더인지 자동 탐지한 뒤 전량 다운로드한다.
+    (로그인·데이터 확보는 사용자가 직접 — 브라우저 콘솔 fetch 등)"""
+    out_dir = os.path.expanduser(args.out)
+    try:
+        with open(os.path.expanduser(args.data), encoding="utf-8") as f:
+            data = json.load(f)
+    except Exception as e:
+        print(f"{C.RED}✗ 데이터 파일을 못 읽었어요: {e}{C.R}"); sys.exit(1)
+    if not args.url_tmpls:
+        print(f"{C.RED}✗ --url 템플릿이 필요해요{C.R} {C.DIM}"
+              f'(예: --url "https://cdn.site.com/{{folder}}/{{id}}.webp"){C.R}')
+        sys.exit(1)
+    idpat = re.compile(args.id_pattern)
+
+    # 1) 필드명별 자산 ID 수집 (JSON 트리 전체 순회)
+    groups = {}
+    def walk(o, field=None):
+        if isinstance(o, dict):
+            for k, v in o.items():
+                walk(v, k)
+        elif isinstance(o, list):
+            for x in o:
+                walk(x, field)
+        elif isinstance(o, str) and field and idpat.match(o):
+            groups.setdefault(field, set()).add(o)
+    walk(data)
+    if not groups:
+        print(f"{C.RED}✗ 자산 ID를 못 찾았어요. --id-pattern 조정 필요{C.R}"); sys.exit(1)
+    total = set()
+    for s in groups.values():
+        total |= s
+    print(f"\n{C.B}{C.MAG}🕵  데이터 모드{C.R} {C.DIM}· 필드 {len(groups)}개 · "
+          f"고유 자산 ID {len(total)}개{C.R}")
+
+    # 2) 후보 URL 빌더 (템플릿 × 폴더)
+    folders = [f.strip() for f in args.folders.split(",") if f.strip()]
+    if not folders:   # 안 주면 필드명 + CapCase 로 약하게 추론
+        auto = set()
+        for fld in groups:
+            auto.add(fld); auto.add(fld[:1].upper() + fld[1:])
+        folders = sorted(auto)
+    candidates = []
+    for t in args.url_tmpls:
+        if "{folder}" in t:
+            for fld in folders:
+                candidates.append(t.replace("{folder}", fld))
+        else:
+            candidates.append(t)
+    build = lambda tmpl, aid: tmpl.replace("{id}", aid)
+
+    def looks_asset(ctype, raw=b""):
+        """SPA 폴백(index.html)·JSON 오탐지 걸러내기 — 진짜 파일인지 판단.
+        HEAD는 서버가 거짓 Content-Type을 주기도 해서 실제 바이트로 확인."""
+        ct = (ctype or "").lower()
+        if any(x in ct for x in ("html", "json", "xml")):
+            return False
+        if raw:
+            head = raw[:5]
+            if head[:1] == b"<":                 # <!doctype html / <svg 외 텍스트
+                return head[:4] == b"<svg"
+            return True                          # 바이너리 = 자산으로 봄
+        return "text/" not in ct
+
+    def head_ok(url):
+        try:
+            raw, ctype = fetch(url, timeout=8)   # 실제 GET 으로 바이트 확인
+        except Exception:
+            return False
+        return looks_asset(ctype, raw)
+
+    # 3) 그룹별 폴더 자동 탐지 (샘플 몇 개 찔러보기)
+    print(f"{C.DIM}폴더 자동 탐지 중… (후보 {len(candidates)}개){C.R}")
+    group_tmpl = {}
+    for field, ids in sorted(groups.items(), key=lambda x: -len(x[1])):
+        found = None
+        for aid in list(ids)[:5]:
+            for tmpl in candidates:
+                if head_ok(build(tmpl, aid)):
+                    found = tmpl; break
+            if found:
+                break
+        group_tmpl[field] = found
+        lbl = found.replace("{id}", "…") if found else "✗ 못 찾음(건너뜀)"
+        col = C.CYN if found else C.RED
+        print(f"  {field}: {len(ids)}개 → {col}{lbl}{C.R}")
+
+    # 4) 다운로드 (탐지된 템플릿, 실패 시 다른 후보로 폴백)
+    stats = {"ok": 0, "fail": 0, "bytes": 0}
+    lock = threading.Lock()
+    jobs = []
+    for field, ids in groups.items():
+        tmpl = group_tmpl.get(field)
+        if not tmpl:
+            continue
+        others = [c for c in candidates if c != tmpl]
+        for aid in ids:
+            jobs.append((aid, tmpl, others))
+
+    def grab(job):
+        aid, tmpl, others = job
+        primary = build(tmpl, aid)
+        if os.path.exists(local_path(out_dir, primary)):
+            with lock: stats["ok"] += 1
+            return
+        for u in [primary] + [build(o, aid) for o in others]:
+            try:
+                raw, ctype = fetch(u)
+            except Exception:
+                continue
+            if not looks_asset(ctype, raw):   # SPA 폴백 등은 건너뜀
+                continue
+            save(local_path(out_dir, u), raw)
+            with lock:
+                stats["ok"] += 1; stats["bytes"] += len(raw)
+            return
+        with lock:
+            stats["fail"] += 1
+
+    print(f"\n{C.DIM}다운로드 {len(jobs)}개…{C.R}")
+    with ThreadPoolExecutor(max_workers=args.jobs) as ex:
+        for i, _ in enumerate(ex.map(grab, jobs), 1):
+            if i % 300 == 0:
+                print(f"  {C.DIM}...{i}/{len(jobs)} "
+                      f"(성공 {stats['ok']} 실패 {stats['fail']}){C.R}")
+
+    print(f"\n{C.B}{C.GRN}✔ 완료{C.R}  성공 {C.GRN}{stats['ok']}{C.R} · "
+          f"실패 {C.RED}{stats['fail']}{C.R} · 총 {C.CYN}{human(stats['bytes'])}{C.R}")
+    print(f"{C.DIM}→ {out_dir}{C.R}\n")
+
+
 def print_help():
     print(f"""
 {C.B}{C.MAG}🕵  steal{C.R} {C.DIM}— 웹페이지의 모든 소스를 훔쳐 로컬에 저장{C.R}
@@ -367,7 +500,16 @@ def print_help():
   {C.YEL}--only{C.R}      특정 확장자만 긁기      {C.DIM}(예: --only pdf,zip,mp3){C.R}
   {C.YEL}--sitemap, -sm{C.R} 사이트의 모든 페이지 긁기 {C.DIM}(robots.txt+sitemap.xml 활용){C.R}
   {C.YEL}--sw{C.R}        PWA 앱 자산 전체 긁기   {C.DIM}(서비스워커 sw.js precache 활용){C.R}
+  {C.YEL}--data{C.R}      데이터 JSON 으로 자산 긁기 {C.DIM}(로그인 뒤 얻은 데이터 → 폴더 자동탐지){C.R}
   {C.YEL}help{C.R}        이 도움말 보기
+
+{C.B}--data 모드{C.R} {C.DIM}(로그인 벽 뒤의 자산: 로그인은 당신이, 나머진 steal){C.R}
+  {C.DIM}로그인된 브라우저 콘솔에서 데이터 API를 fetch해 JSON 저장 후:{C.R}
+  {C.CYN}steal --data tc_data.json \\{C.R}
+  {C.CYN}      --url "https://cdn.site.com/{{folder}}/{{id}}.webp" \\{C.R}
+  {C.CYN}      --url "https://site.com/{{folder}}/{{id}}.webp" \\{C.R}
+  {C.CYN}      --folders EquipIcons,SkillIcons,Materials,Hero{C.R}
+  {C.DIM}→ JSON에서 자산 ID 추출 → 필드별 폴더 자동탐지 → 전량 다운로드(+폴백){C.R}
 
 {C.B}예시{C.R}
   {C.DIM}$ steal python.org{C.R}
@@ -402,9 +544,18 @@ def main():
         prog="steal",
         description="웹페이지의 모든 소스를 긁어 로컬에 저장한다 (단일 페이지).",
         add_help=False)
-    ap.add_argument("url", help="긁을 페이지 주소")
+    ap.add_argument("url", nargs="?", help="긁을 페이지 주소")
     ap.add_argument("--out", default="~/Desktop/assets",
                     help="저장 폴더 (기본: ~/Desktop/assets)")
+    # --data 모드: 로그인해서 받은 데이터 JSON 에서 자산 ID 추출 → 폴더 자동탐지 → 전량 다운로드
+    ap.add_argument("--data", metavar="파일",
+                    help="자산 ID가 든 JSON 파일 (로그인 후 직접 확보한 데이터)")
+    ap.add_argument("--url", dest="url_tmpls", action="append", metavar="템플릿",
+                    help="자산 URL 템플릿, {id}·{folder} 사용 (여러 번 지정 가능)")
+    ap.add_argument("--folders", default="", metavar="목록",
+                    help="{folder} 후보 (쉼표로 여러 개). 안 주면 필드명 등에서 자동 추론")
+    ap.add_argument("--id-pattern", default=r"^[A-Za-z][A-Za-z0-9_-]{18,}$",
+                    metavar="정규식", help="자산 ID로 볼 문자열 패턴")
     ap.add_argument("-j", "--jobs", type=int, default=8, help="동시 다운로드 수")
     ap.add_argument("-s", "--sort", action="store_true",
                     help="(타이틀)이미지/(타이틀)오디오/(타이틀)동영상 식으로 종류별 폴더에 저장")
@@ -426,6 +577,14 @@ def main():
     argv2 = ["--sitemap" if a == "-sm" else a for a in sys.argv[1:]]
     args = ap.parse_args(argv2)
 
+    # --data 모드: 데이터 JSON 기반 자산 다운로드 (로그인은 사용자가 직접)
+    if args.data:
+        data_mode(args)
+        return
+
+    if not args.url:
+        print(f"{C.RED}✗ 주소가 필요해요.{C.R} {C.DIM}steal help 로 사용법 확인{C.R}")
+        sys.exit(1)
     start_url = args.url
     if not urlparse(start_url).scheme:
         start_url = "https://" + start_url
